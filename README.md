@@ -319,3 +319,6 @@ type trades_log.csv   # Windows
 ---
 
 **Happy Trading! 🚀** (But remember - always test first! 🧪)
+
+
+

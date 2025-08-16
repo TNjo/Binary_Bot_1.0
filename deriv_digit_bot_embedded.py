@@ -8,12 +8,19 @@ How it works
 - Subscribes to ticks and keeps a sliding window of the last 4 digits.
 - If the current 4-digit window matches any pattern with success_count >= MIN_SUCCESS_COUNT,
   it triggers a trade signal: DIGITOVER with barrier=5, duration=1 tick.
+- ADAPTIVE PATTERN REMOVAL: Any pattern that results in a loss is immediately removed from both 
+  memory and the CSV file to prevent future losses from the same failing pattern.
+- NEW PATTERN DISCOVERY: Continuously monitors all 4-digit sequences. When a new pattern 
+  achieves 2 consecutive successes, it's automatically added to the CSV AND immediately 
+  activated for trading in the current session.
 
 Safety & Defaults
 -----------------
 - DRY_RUN = True by default (simulates trades; does NOT buy).
 - Strongly recommended to use a VIRTUAL ACCOUNT token while testing.
 - Risk controls: max daily loss, max consecutive losses, cooldown after a loss, one open contract at a time.
+- Auto-removal of failing patterns for improved performance over time.
+- Smart pattern discovery adds promising new patterns and activates them immediately.
 
 Setup
 -----
@@ -37,31 +44,32 @@ from datetime import datetime, timezone
 from websocket import create_connection
 
 # --------------- CONFIG ---------------
-APP_ID = "1089"  # 1089 is a public test app_id; replace with your own if you have one
-YOUR_API_TOKEN = "mTpcAkemNjB4s3I "  # <-- paste your token here
+# Load from environment variables for cloud deployment
+APP_ID = os.getenv("DERIV_APP_ID", "1089")  # 1089 is a public test app_id
+YOUR_API_TOKEN = os.getenv("DERIV_API_TOKEN", "")  # <-- Set via environment variable
 
-CSV_PATH = "100__Success_Patterns__All_Datasets_Combined_.csv"
+CSV_PATH = os.getenv("CSV_PATH", "Ranked_100__Success_Patterns__All_Datasets_Combined_ (1).csv")
 
-MARKET_SYMBOL = "R_100"  # common choices: R_10, R_25, R_50, R_75, R_100
-CONTRACT_TYPE = "DIGITOVER"  # This dataset implies next digit > 5, so we use DIGITOVER
-BARRIER = "5"
-DURATION = 1
-DURATION_UNIT = "t"  # one tick
+MARKET_SYMBOL = os.getenv("MARKET_SYMBOL", "R_100")  # common choices: R_10, R_25, R_50, R_75, R_100
+CONTRACT_TYPE = os.getenv("CONTRACT_TYPE", "DIGITOVER")  # This dataset implies next digit > 5, so we use DIGITOVER
+BARRIER = os.getenv("BARRIER", "5")
+DURATION = int(os.getenv("DURATION", "1"))
+DURATION_UNIT = os.getenv("DURATION_UNIT", "t")  # one tick
 
-STAKE = 1  # USD per trade
+STAKE = float(os.getenv("STAKE", "1"))  # USD per trade
 
 # Risk controls
-MAX_DAILY_LOSS = 5.0
-MAX_CONSECUTIVE_LOSSES = 5
-COOLDOWN_AFTER_LOSS_SEC = 20
-MAX_TRADES = 200
+MAX_DAILY_LOSS = float(os.getenv("MAX_DAILY_LOSS", "1000.0"))
+MAX_CONSECUTIVE_LOSSES = int(os.getenv("MAX_CONSECUTIVE_LOSSES", "5"))
+COOLDOWN_AFTER_LOSS_SEC = int(os.getenv("COOLDOWN_AFTER_LOSS_SEC", "20"))
+MAX_TRADES = int(os.getenv("MAX_TRADES", "2000"))
 
 # Pattern filter
-MIN_SUCCESS_COUNT = 3  # only patterns seen at least this many times
+MIN_SUCCESS_COUNT = int(os.getenv("MIN_SUCCESS_COUNT", "1"))  # only patterns seen at least this many times
 # --------------------------------------
 
-# Safety default: simulate by default
-DRY_RUN = True
+# Safety default: simulate by default (override with DRY_RUN=false environment variable)
+DRY_RUN = os.getenv("DRY_RUN", "true").lower() == "true"
 
 # -------- Utility functions --------
 def now_iso():
@@ -79,17 +87,21 @@ def extract_last_digit(quote) -> int:
 
 def load_patterns(csv_path, min_hits=1):
     """
-    Load 4-digit patterns from CSV. Returns (patterns_set, meta_dict)
+    Load 4-digit patterns from CSV. Returns (patterns_set, meta_dict, all_rows)
     patterns_set: set[tuple[int,int,int,int]]
-    meta_dict: dict[tuple]-> {"success_count":int}
+    meta_dict: dict[tuple]-> {"success_count":int, "next_numbers": str}
+    all_rows: list of all CSV rows for rewriting CSV
     """
     patterns = set()
     meta = {}
+    all_rows = []
     with open(csv_path, newline="", encoding="utf-8") as f:
         r = csv.DictReader(f)
         for row in r:
+            all_rows.append(row)  # Store all rows for CSV rewriting
             p_str = row.get("Pattern", "").strip()
             sc = int(row.get("Success Count", "0"))
+            nn = row.get("Next Numbers", "").strip()
             try:
                 seq = tuple(ast.literal_eval(p_str))
             except Exception as e:
@@ -100,8 +112,77 @@ def load_patterns(csv_path, min_hits=1):
                 continue
             if sc >= min_hits:
                 patterns.add(seq)
-                meta[seq] = {"success_count": sc}
-    return patterns, meta
+                meta[seq] = {"success_count": sc, "next_numbers": nn}
+    return patterns, meta, all_rows
+
+def remove_pattern_from_csv(csv_path, failed_pattern, all_rows):
+    """
+    Remove a failed pattern from the CSV file and return updated rows.
+    """
+    failed_pattern_str = str(failed_pattern)
+    updated_rows = []
+    removed = False
+    
+    for row in all_rows:
+        p_str = row.get("Pattern", "").strip().strip('"')  # Remove quotes
+        if p_str == failed_pattern_str:
+            print(f"[{now_iso()}] Removing failed pattern {failed_pattern} from CSV")
+            removed = True
+            continue  # Skip this row (remove it)
+        updated_rows.append(row)
+    
+    if removed:
+        # Rewrite the CSV file
+        with open(csv_path, "w", newline="", encoding="utf-8") as f:
+            if updated_rows:
+                fieldnames = updated_rows[0].keys()
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                writer.writeheader()
+                writer.writerows(updated_rows)
+            else:
+                # If no rows left, create empty CSV with headers
+                writer = csv.DictWriter(f, fieldnames=["Pattern", "Success Count", "Next Numbers"])
+                writer.writeheader()
+        
+        print(f"[{now_iso()}] Updated CSV file: removed pattern {failed_pattern}")
+    
+    return updated_rows
+
+def add_pattern_to_csv(csv_path, new_pattern, success_count, next_numbers, all_rows):
+    """
+    Add a new successful pattern to the CSV file and return updated rows.
+    """
+    new_pattern_str = str(new_pattern)
+    
+    # Check if pattern already exists
+    for row in all_rows:
+        p_str = row.get("Pattern", "").strip().strip('"')
+        if p_str == new_pattern_str:
+            print(f"[{now_iso()}] Pattern {new_pattern} already exists in CSV")
+            return all_rows
+    
+    # Add new pattern
+    new_row = {
+        "Pattern": f'"{new_pattern_str}"',
+        "Success Count": str(success_count),
+        "Next Numbers": str(next_numbers)
+    }
+    
+    all_rows.append(new_row)
+    
+    # Rewrite the CSV file
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        if all_rows:
+            fieldnames = all_rows[0].keys()
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(all_rows)
+        else:
+            writer = csv.DictWriter(f, fieldnames=["Pattern", "Success Count", "Next Numbers"])
+            writer.writeheader()
+    
+    print(f"[{now_iso()}] Added new successful pattern {new_pattern} to CSV (success_count={success_count})")
+    return all_rows
 
 def graceful_exit(signum, frame):
     print(f"\n[{now_iso()}] Received signal {signum}. Exiting gracefully.")
@@ -112,11 +193,35 @@ signal.signal(signal.SIGTERM, graceful_exit)
 
 # -------------- Main --------------
 def main():
-    patterns, meta = load_patterns(CSV_PATH, MIN_SUCCESS_COUNT)
+    # Validate configuration for cloud deployment
+    if not YOUR_API_TOKEN and not DRY_RUN:
+        print("[ERROR] DERIV_API_TOKEN environment variable is required for live trading.")
+        sys.exit(1)
+    
+    if not os.path.exists(CSV_PATH):
+        print(f"[ERROR] CSV file not found: {CSV_PATH}")
+        sys.exit(1)
+    
+    print(f"[{now_iso()}] Starting Deriv Trading Bot...")
+    print(f"[{now_iso()}] Configuration:")
+    print(f"  - Market: {MARKET_SYMBOL}")
+    print(f"  - Stake: ${STAKE}")
+    print(f"  - DRY_RUN: {DRY_RUN}")
+    print(f"  - Min Success Count: {MIN_SUCCESS_COUNT}")
+    print(f"  - Max Daily Loss: ${MAX_DAILY_LOSS}")
+    
+    patterns, meta, all_csv_rows = load_patterns(CSV_PATH, MIN_SUCCESS_COUNT)
     if not patterns:
         print(f"[ERROR] No patterns loaded from {CSV_PATH}. Check file path and 'MIN_SUCCESS_COUNT'.")
         sys.exit(1)
     print(f"[{now_iso()}] Loaded {len(patterns)} patterns (min hits = {MIN_SUCCESS_COUNT}).")
+    
+    # Track removed patterns for logging
+    removed_patterns = set()
+    
+    # Track new patterns for potential addition to CSV
+    new_pattern_tracker = {}  # pattern -> {"streak": int, "next_numbers": list, "last_observed": tick_time}
+    added_patterns = set()    # Patterns added to CSV and activated in this session (for statistics)
 
     # Connect WS
     ws = create_connection(f"wss://ws.derivws.com/websockets/v3?app_id={APP_ID}", sslopt={"cert_reqs": ssl.CERT_NONE})
@@ -147,6 +252,9 @@ def main():
     consecutive_losses = 0
     trades = 0
     last_trade_ts = 0
+    
+    # For tracking new patterns
+    previous_window = None  # Store previous 4-digit window for new pattern evaluation
 
     # Prepare trade log
     log_path = "trades_log.csv"
@@ -163,6 +271,57 @@ def main():
         if "tick" in msg:
             tick = msg["tick"]
             d = extract_last_digit(tick["quote"])
+            tick_time = tick.get("epoch", time.time())
+            
+            # Track new patterns if we have a previous window
+            if previous_window is not None and len(previous_window) == 4:
+                prev_pattern = tuple(previous_window)
+                
+                # Only track patterns not already in CSV and not already added this session
+                if prev_pattern not in patterns and prev_pattern not in removed_patterns and prev_pattern not in added_patterns:
+                    # Check if this pattern would have been successful (next digit > 5)
+                    was_successful = d > 5
+                    
+                    if prev_pattern not in new_pattern_tracker:
+                        new_pattern_tracker[prev_pattern] = {
+                            "streak": 0, 
+                            "next_numbers": [], 
+                            "last_observed": tick_time
+                        }
+                    
+                    # Update pattern tracking
+                    tracker = new_pattern_tracker[prev_pattern]
+                    tracker["next_numbers"].append(d)
+                    tracker["last_observed"] = tick_time
+                    
+                    if was_successful:
+                        tracker["streak"] += 1
+                        print(f"[{now_iso()}] New pattern {prev_pattern} success #{tracker['streak']} (next digit: {d})")
+                        
+                        # Add to CSV if 2 consecutive successes
+                        if tracker["streak"] >= 2:
+                            success_count = tracker["streak"]
+                            next_numbers = tracker["next_numbers"]
+                            all_csv_rows = add_pattern_to_csv(CSV_PATH, prev_pattern, success_count, next_numbers, all_csv_rows)
+                            
+                            # Add to active patterns for immediate use in current session
+                            patterns.add(prev_pattern)
+                            meta[prev_pattern] = {"success_count": success_count, "next_numbers": str(next_numbers)}
+                            
+                            added_patterns.add(prev_pattern)
+                            print(f"[{now_iso()}] Pattern {prev_pattern} is now ACTIVE for trading in current session!")
+                            
+                            # Remove from tracker as it's now added
+                            del new_pattern_tracker[prev_pattern]
+                    else:
+                        # Reset streak on failure
+                        if tracker["streak"] > 0:
+                            print(f"[{now_iso()}] New pattern {prev_pattern} failed after {tracker['streak']} successes (next digit: {d})")
+                        tracker["streak"] = 0
+            
+            # Store current window for next iteration
+            previous_window = list(window) if len(window) == 4 else None
+            
             window.append(d)
 
             # Wait until we have 4 digits in the window
@@ -257,10 +416,17 @@ def main():
                     if profit < 0:
                         consecutive_losses += 1
                         last_loss_time = time.time()
+                        # Remove failing pattern
+                        if matched_pattern and matched_pattern not in removed_patterns:
+                            print(f"[{now_iso()}] Pattern {matched_pattern} failed (loss: {profit}). Removing from future consideration.")
+                            patterns.discard(matched_pattern)  # Remove from active patterns
+                            removed_patterns.add(matched_pattern)
+                            # Remove from CSV
+                            all_csv_rows = remove_pattern_from_csv(CSV_PATH, matched_pattern, all_csv_rows)
                     else:
                         consecutive_losses = 0
                     with open(log_path, "a", newline="", encoding="utf-8") as f:
-                        w = csv.writer(f); w.writerow([now_iso(), MARKET_SYMBOL, "", "", "SETTLE_SIM", open_contract_id, "", profit, pnl_today, f"pattern={matched_pattern}, next_digit={d}"])
+                        w = csv.writer(f); w.writerow([now_iso(), MARKET_SYMBOL, "", "", "SETTLE_SIM", open_contract_id, "", profit, pnl_today, f"pattern={matched_pattern}, next_digit={d}, removed={'Yes' if profit < 0 else 'No'}"])
                     print(f"[{now_iso()}] SIM settled: pattern {matched_pattern} → next_digit={d}, profit {profit:.2f}, PnL today {pnl_today:.2f}.")
                     open_contract_id = None
                     matched_pattern = None  # Reset the matched pattern
@@ -277,10 +443,17 @@ def main():
                 if profit < 0:
                     consecutive_losses += 1
                     last_loss_time = time.time()
+                    # Remove failing pattern
+                    if matched_pattern and matched_pattern not in removed_patterns:
+                        print(f"[{now_iso()}] Pattern {matched_pattern} failed (loss: {profit:.2f}). Removing from future consideration.")
+                        patterns.discard(matched_pattern)  # Remove from active patterns
+                        removed_patterns.add(matched_pattern)
+                        # Remove from CSV
+                        all_csv_rows = remove_pattern_from_csv(CSV_PATH, matched_pattern, all_csv_rows)
                 else:
                     consecutive_losses = 0
                 with open(log_path, "a", newline="", encoding="utf-8") as f:
-                    w = csv.writer(f); w.writerow([now_iso(), MARKET_SYMBOL, "", "", "SETTLE", open_contract_id, "", profit, pnl_today, f"pattern={matched_pattern}"])
+                    w = csv.writer(f); w.writerow([now_iso(), MARKET_SYMBOL, "", "", "SETTLE", open_contract_id, "", profit, pnl_today, f"pattern={matched_pattern}, removed={'Yes' if profit < 0 else 'No'}"])
                 print(f"[{now_iso()}] Settled {open_contract_id}: pattern {matched_pattern}, profit {profit:.2f}. PnL today {pnl_today:.2f}.")
                 open_contract_id = None
                 matched_pattern = None  # Reset the matched pattern
@@ -288,6 +461,21 @@ def main():
         elif "error" in msg:
             print(f"[{now_iso()}] WS error: {msg['error']['message']}")
             time.sleep(1)
+
+    # Report final statistics
+    print(f"\n[{now_iso()}] Session completed.")
+    print(f"Total patterns removed due to failures: {len(removed_patterns)}")
+    if removed_patterns:
+        print("Removed patterns:", removed_patterns)
+    print(f"New patterns discovered and activated: {len(added_patterns)}")
+    if added_patterns:
+        print("Added patterns (now active for trading):", added_patterns)
+    print(f"New patterns still being tracked: {len(new_pattern_tracker)}")
+    if new_pattern_tracker:
+        for pattern, info in new_pattern_tracker.items():
+            print(f"  {pattern}: {info['streak']} consecutive successes")
+    remaining_patterns = len(patterns)
+    print(f"Total active patterns for trading: {remaining_patterns}")
 
 if __name__ == "__main__":
     print(">>> Tip: set DRY_RUN=true (default) while testing, and use a VIRTUAL account token for safety.")

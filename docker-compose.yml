@@ -1,0 +1,51 @@
+version: '3.8'
+
+services:
+  deriv-bot:
+    build: .
+    container_name: deriv-trading-bot
+    restart: unless-stopped
+    environment:
+      # Trading Configuration
+      - DERIV_API_TOKEN=${DERIV_API_TOKEN}
+      - DERIV_APP_ID=${DERIV_APP_ID:-1089}
+      - MARKET_SYMBOL=${MARKET_SYMBOL:-R_100}
+      - STAKE=${STAKE:-1}
+      - DRY_RUN=${DRY_RUN:-true}
+      
+      # Risk Management
+      - MAX_DAILY_LOSS=${MAX_DAILY_LOSS:-1000}
+      - MAX_CONSECUTIVE_LOSSES=${MAX_CONSECUTIVE_LOSSES:-5}
+      - MAX_TRADES=${MAX_TRADES:-2000}
+      - COOLDOWN_AFTER_LOSS_SEC=${COOLDOWN_AFTER_LOSS_SEC:-20}
+      
+      # Pattern Configuration
+      - MIN_SUCCESS_COUNT=${MIN_SUCCESS_COUNT:-1}
+      - CSV_PATH=${CSV_PATH:-Ranked_100__Success_Patterns__All_Datasets_Combined_ (1).csv}
+      
+      # Trading Parameters
+      - CONTRACT_TYPE=${CONTRACT_TYPE:-DIGITOVER}
+      - BARRIER=${BARRIER:-5}
+      - DURATION=${DURATION:-1}
+      - DURATION_UNIT=${DURATION_UNIT:-t}
+    
+    volumes:
+      # Persist logs and updated CSV files
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./trades_log.csv:/app/trades_log.csv
+      
+    # Logging configuration
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "100m"
+        max-file: "5"
+    
+    # Resource limits (adjust based on your needs)
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+        reservations:
+          memory: 256M
