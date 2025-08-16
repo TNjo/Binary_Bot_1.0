@@ -1,0 +1,7 @@
+# Deriv Trading Bot Dependencies
+# Main WebSocket library for connecting to Deriv API
+websocket-client>=1.6.0
+
+# Optional: For better performance and debugging
+# requests>=2.31.0  # Uncomment if you add HTTP API calls
+# pandas>=1.5.0     # Uncomment if you add data analysis features
